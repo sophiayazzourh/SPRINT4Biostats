@@ -1,0 +1,621 @@
+---
+title: "Preparing SPRINT Data for Longitudinal Analyses"
+author: "Sophia Yazzourh"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: '2'
+  html_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+knit: (function(inputFile, encoding) { root <- dirname(dirname(normalizePath(inputFile))); rmarkdown::render(inputFile, encoding = encoding, output_format = "pdf_document", output_dir = root, knit_root_dir = root) })
+geometry: margin=0.85in
+fontsize: 11pt
+header-includes:
+  - \usepackage{fvextra}
+  - \usepackage{adjustbox}
+  - \usepackage{etoolbox}
+  - \AtBeginDocument{\fvset{breaklines=true,breakanywhere=true,fontsize=\small}}
+  - \AtBeginDocument{\DefineVerbatimEnvironment{verbatim}{Verbatim}{breaklines=true,breakanywhere=true,fontsize=\small}}
+  - \AtBeginDocument{\RecustomVerbatimEnvironment{Highlighting}{Verbatim}{commandchars=\\\{\},breaklines=true,breakanywhere=true,fontsize=\small}}
+  - \BeforeBeginEnvironment{tabular}{\begin{adjustbox}{max width=\linewidth}}
+  - \AfterEndEnvironment{tabular}{\end{adjustbox}}
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(fig.align = "center", out.width = "100%", fig.width = 7, fig.height = 4.5, dpi = 300,
+                      message = FALSE, warning = FALSE, error = FALSE,
+                      cache = FALSE)
+options(width = 72, pillar.width = 72)
+knitr::opts_chunk$set(echo=TRUE,message=FALSE,warning=FALSE,fig.align="center",dpi=300)
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(readr)
+  library(tidyr)
+  library(ggplot2)
+  library(mice)
+  library(purrr)
+  library(knitr)
+  library(forcats)
+  library(scales)
+})
+```
+
+# Introduction
+
+This document illustrates the preparation of the SPRINT public-use data for longitudinal analyses. The goal is to provide a transparent and reproducible workflow that starts from the original SPRINT files, extracts the variables of interest, constructs treatment summaries, handles missing data, and produces a final longitudinal dataset ready for analyses.
+
+The report documents the preprocessing pipeline and reproduces the missingness, cohort selection, baseline characteristics, blood-pressure trends, and treatment-space reduction relevant to Sections 2 and 3 of the manuscript.
+
+# Run the preprocessing pipeline
+
+In this first part, we run the three preparation scripts. These scripts extract baseline and longitudinal covariates, construct treatment variables, concatenate the resulting files, and handle missing data.
+
+
+## Step 1 -- Run preprocessing scripts
+
+
+```{r run-scripts, results="hide", fig.keep="none"}
+data_dir <- "./SPRINT_2025-12/SPRINT/data/"
+source("scripts/01_01_variables_extraction.R", encoding = "UTF-8")
+source("scripts/01_02_treatment_construction.R", encoding = "UTF-8")
+source("scripts/01_03_concatenation_and_missingness.R", encoding = "UTF-8")
+```
+
+# Load the reconstructed longitudinal dataset
+
+```{r load-final-data}
+longitudinal_long <- read_csv(
+  file.path(
+    "outputs/01_data_preparation",
+    "03_concatenation_and_missingness",
+    "longitudinal_long_mice_imp_1.csv"
+  ),
+  show_col_types = FALSE
+)
+
+```
+
+## Missingness before cohort selection and imputation 
+
+```{r missing-data-table}
+
+# ----------------------------------------------------------
+# 1. Read outputs from scripts 01 and 02
+# ----------------------------------------------------------
+
+path01 <- "outputs/01_data_preparation/01_data_extraction"
+path02 <- "outputs/01_data_preparation/02_treatment_construction"
+
+baseline <- read_csv(
+  file.path(path01, "baseline_fixed_extraction.csv"),
+  show_col_types = FALSE
+)
+
+visits <- c("0M", "1M", "2M", "3M", "6M", "9M", "12M")
+visit_orders <- c(1, 3, 4, 5, 6, 7, 8)
+
+H <- map2_dfr(visits, visit_orders, function(v, vo) {
+  read_csv(
+    file.path(path01, paste0("H_", v, "_extraction.csv")),
+    show_col_types = FALSE
+  ) |>
+    mutate(Visit = v, VISITORDER = vo)
+})
+
+treatments <- read_csv(
+  file.path(path02, "treatment_cleaned.csv"),
+  show_col_types = FALSE
+) |>
+  select(MASKID, VISITORDER, TREATMENT_CLASS_FINAL) |>
+  distinct(MASKID, VISITORDER, .keep_all = TRUE)
+
+# ----------------------------------------------------------
+# 2. Baseline missingness
+# All randomized participants (N = 9,361)
+# ----------------------------------------------------------
+
+patient_ids <- baseline |>
+  distinct(MASKID)
+
+N_total <- nrow(patient_ids)
+
+missing_baseline <- baseline |>
+  select(-MASKID) |>
+  summarise(
+    across(
+      everything(),
+      ~ sprintf(
+        "%d (%.1f%%)",
+        sum(is.na(.x)),
+        100 * sum(is.na(.x)) / N_total
+      )
+    )
+  ) |>
+  pivot_longer(
+    everything(),
+    names_to = "Variable",
+    values_to = "0M"
+  )
+
+# ----------------------------------------------------------
+# 3. Missingness by scheduled visit
+# Include participants with absent visit records
+# Treatment information at all seven visits
+# ----------------------------------------------------------
+
+missing_long <- map2_dfr(
+  visits,
+  visit_orders,
+  function(v, vo) {
+
+    visit_data <- H |>
+      filter(Visit == v) |>
+      select(
+        MASKID, SEATSYS, SEATDIAST, SEATHEART
+      )
+
+    # Initial treatment is recorded at RZ2
+    treatment_order <- if (vo == 1) 2 else vo
+
+    # Include treatment recorded at 12M
+    treatment_data <- treatments |>
+      filter(VISITORDER == treatment_order) |>
+      select(MASKID, TREATMENT_CLASS_FINAL)
+
+    patient_ids |>
+      left_join(visit_data, by = "MASKID") |>
+      left_join(treatment_data, by = "MASKID") |>
+      summarise(
+        across(
+          -MASKID,
+          ~ sprintf(
+            "%d (%.1f%%)",
+            sum(is.na(.x)),
+            100 * sum(is.na(.x)) / N_total
+          )
+        )
+      ) |>
+      pivot_longer(
+        everything(),
+        names_to = "Variable",
+        values_to = "Missing"
+      ) |>
+      mutate(Visit = v)
+  }
+)
+
+missing_long <- missing_long |>
+  pivot_wider(
+    names_from = Visit,
+    values_from = Missing
+  )
+
+# ----------------------------------------------------------
+# 4. Construct the final missing-data table
+# ----------------------------------------------------------
+
+missing_table <- bind_rows(
+  missing_baseline,
+  missing_long
+) |>
+  group_by(Variable) |>
+  summarise(
+    across(
+      all_of(visits),
+      ~ first(na.omit(.x), default = NA_character_)
+    ),
+    .groups = "drop"
+  ) |>
+  mutate(
+    across(
+      -Variable,
+      ~ replace_na(.x, "—")
+    ),
+    Variable = recode(
+      Variable,
+      TREATMENT_CLASS_FINAL = "Treatment at each stage",
+      RZ_AGE = "Age",
+      GENDER = "Gender",
+      RACE = "Race",
+      CVDHISTORY = "Cardiovascular disease history",
+      SMOKED100 = "Smoking history",
+      DIABETES = "Diabetes",
+      ASPIRIN = "Aspirin use",
+      STATINE = "Statin use",
+      HDL = "HDL cholesterol",
+      HEIGHT = "Height",
+      WEIGHT = "Weight",
+      SEATSYS = "Systolic blood pressure",
+      SEATDIAST = "Diastolic blood pressure",
+      SEATHEART = "Heart rate"
+    )
+  )
+
+# ----------------------------------------------------------
+# 5. Display table directly in the R Markdown
+# ----------------------------------------------------------
+
+kable(
+  missing_table,
+  caption = paste(
+    "Missing data by variable and scheduled visit",
+    "among all", format(N_total, big.mark = ","),
+    "randomized SPRINT participants,",
+    "before cohort selection and multiple imputation.",
+    "Values are presented as n (%)."
+  ),
+  align = "lccccccc"
+)
+```
+
+**Note:** Percentages are calculated relative to the full randomized population (N = 9,361), rather than the final analytic cohort (N = 7,704). Missing values include unavailable measurements and absent visit records. Baseline characteristics were measured once at study entry, whereas clinical measurements were collected longitudinally. Treatment information is summarized at all seven scheduled visits, including 12 months, although only the first six treatment assignments (baseline through 9 months) are used as decision stages in the longitudinal analyses. Dashes indicate variables measured only at baseline.
+
+## Missingness after imputation
+
+```{r missingness-after-imputation}
+
+# 1. Overall missingness after imputation
+missing_after <- longitudinal_long |>
+  summarise(across(everything(), ~ sum(is.na(.x)))) |>
+  pivot_longer(
+    everything(),
+    names_to = "Variable",
+    values_to = "Missing"
+  ) |>
+  mutate(
+    Percentage = round(100 * Missing / nrow(longitudinal_long), 2)
+  )
+
+knitr::kable(
+  missing_after,
+  caption = "Remaining missing values after multiple imputation."
+)
+
+# 2. Identify observations and participants with missing values
+missing_rows <- longitudinal_long |>
+  filter(if_any(everything(), is.na))
+
+cat("Number of observations with missing values:",
+    nrow(missing_rows), "\n")
+
+cat("Number of participants with missing values:",
+    n_distinct(missing_rows$MASKID), "\n")
+
+# Only report aggregate counts; never print participant-level records.
+
+# 3. Missingness by longitudinal visit
+missing_by_visit <- longitudinal_long |>
+  group_by(LONGITUDINAL_TIME) |>
+  summarise(
+    across(-MASKID, ~ sum(is.na(.x))),
+    .groups = "drop"
+  ) |>
+  pivot_longer(
+    -LONGITUDINAL_TIME,
+    names_to = "Variable",
+    values_to = "Missing"
+  ) |>
+  pivot_wider(
+    names_from = LONGITUDINAL_TIME,
+    values_from = Missing,
+    names_prefix = "Stage_"
+  )
+
+knitr::kable(
+  missing_by_visit,
+  caption = "Remaining missing values by longitudinal visit after imputation."
+)
+
+# 4. Specific assessment at 12 months
+dat_12M <- longitudinal_long |>
+  filter(LONGITUDINAL_TIME == 6)
+
+missing_12M <- dat_12M |>
+  filter(if_any(everything(), is.na))
+
+cat("Number of participants with missing values at 12 months:",
+    n_distinct(missing_12M$MASKID), "\n")
+
+cat("Number of missing treatments at 12 months:",
+    sum(is.na(dat_12M$TREATMENT)), "\n")
+
+# Individual records with missing values are not displayed.
+
+# 5. Final consistency checks
+
+# No missing treatment at the six decision stages
+stopifnot(
+  !anyNA(
+    longitudinal_long$TREATMENT[
+      longitudinal_long$LONGITUDINAL_TIME %in% 0:5
+    ]
+  )
+)
+
+# No remaining missing covariates at any visit
+stopifnot(
+  !anyNA(longitudinal_long |> select(-TREATMENT))
+)
+
+cat("All post-imputation consistency checks passed.\n")
+
+```
+
+
+
+
+## Overall dataset structure
+
+```{r patients-by-visit}
+patients_by_visit <- longitudinal_long |>
+  group_by(LONGITUDINAL_TIME, VISITCODE) |>
+  summarise(
+    n_patients = n_distinct(MASKID),
+    .groups = "drop"
+  ) |>
+  arrange(LONGITUDINAL_TIME)
+
+patients_by_visit
+```
+
+## Final analytic cohort selected by the preprocessing script
+
+The analytic cohort is selected once in `scripts/01_03_concatenation_and_missingness.R`, before multiple imputation. The R Markdown does not apply any additional participant-selection criteria. It uses the first imputed longitudinal dataset produced by that script and exports it for downstream analyses.
+
+```{r complete-trajectories}
+longitudinal_complete <- longitudinal_long
+
+readr::write_csv(
+  longitudinal_complete,
+  "./outputs/01_data_preparation/longitudinal_complete.csv"
+)
+
+cat("Number of patients in the analytic cohort:",
+    dplyr::n_distinct(longitudinal_complete$MASKID), "\n")
+cat("Number of longitudinal observations:", nrow(longitudinal_complete), "\n")
+```
+
+
+
+# Characteristics of the final analytic cohort
+
+This section reproduces the baseline characteristics and longitudinal blood-pressure summary reported in Section 3 of the manuscript.
+
+
+## Baseline characteristics (Table 1)
+
+```{r cohort-size}
+baseline_complete <- longitudinal_complete |>
+  dplyr::filter(LONGITUDINAL_TIME == 0)
+# Descriptive statistics are reported in the aggregate tables below.
+```
+
+```{r manuscript-baseline-table}
+# Table 1: one baseline observation per participant
+fmt_mean_sd <- function(x) sprintf("%.1f (%.1f)", mean(x, na.rm = TRUE), sd(x, na.rm = TRUE))
+fmt_n_pct <- function(x) sprintf("%s (%.1f)", sum(x, na.rm = TRUE), 100 * mean(x, na.rm = TRUE))
+
+# Keep the original encodings; verify the coding of categorical variables
+# against the extraction script before interpreting their levels.
+continuous_vars <- c(RZ_AGE = "Age, years", HDL = "HDL cholesterol, mg/dL",
+                     SEATSYS = "Systolic blood pressure, mmHg",
+                     SEATDIAST = "Diastolic blood pressure, mmHg",
+                     SEATHEART = "Heart rate, bpm")
+continuous_table <- tibble(
+  Characteristic = unname(continuous_vars),
+  Value = vapply(names(continuous_vars), function(v)
+    fmt_mean_sd(baseline_complete[[v]]), character(1))
+)
+knitr::kable(continuous_table, caption = "Continuous baseline characteristics of the analytic cohort (mean [SD]).")
+
+# Frequency tables retain all original levels, including unknown/refused categories.
+categorical_vars <- c("GENDER", "CVDHISTORY", "DIABETES", "SMOKED100",
+                      "ASPIRIN", "STATINE", "RACE")
+categorical_table <- purrr::map_dfr(categorical_vars, function(v) {
+  baseline_complete |>
+    count(.data[[v]], name = "n") |>
+    mutate(Variable = v, Level = as.character(.data[[v]]),
+           Percent = sprintf("%.1f", 100 * n / nrow(baseline_complete))) |>
+    select(Variable, Level, n, Percent)
+})
+knitr::kable(categorical_table, caption = "Categorical baseline characteristics of the analytic cohort, n and % of all participants.")
+```
+
+
+## Blood pressure over follow-up (Figure 2)
+
+We now describe the evolution of systolic and diastolic blood pressure over the first year of follow-up among patients with complete trajectories.
+
+```{r blood-pressure-follow-up, fig.width=7, fig.height=4.5, out.width="100%"}
+
+bp_summary <- longitudinal_complete |>
+  dplyr::group_by(LONGITUDINAL_TIME) |>
+  dplyr::summarise(
+    mean_sbp = mean(SEATSYS, na.rm = TRUE),
+    mean_dbp = mean(SEATDIAST, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  tidyr::pivot_longer(
+    cols = c(mean_sbp, mean_dbp),
+    names_to = "measure",
+    values_to = "mean_bp"
+  ) |>
+  dplyr::mutate(
+    measure = dplyr::recode(
+      measure,
+      mean_sbp = "Systolic",
+      mean_dbp = "Diastolic"
+    ),
+    measure = factor(
+      measure,
+      levels = c("Systolic", "Diastolic")
+    )
+  )
+ggplot(
+  bp_summary,
+  aes(
+    x = LONGITUDINAL_TIME,
+    y = mean_bp,
+    color = measure,
+    group = measure
+  )
+) +
+  geom_line(linewidth = 1.2) +
+  geom_point(size = 3) +
+  facet_wrap(~measure, scales = "free_y") +
+  scale_x_continuous(
+    breaks = 0:6,
+    labels = c("0M", "1M", "2M", "3M", "6M", "9M", "12M")
+  ) +
+  labs(
+    title = "Blood pressure over follow-up",
+    x = "Visit",
+    y = "Mean blood pressure (mmHg)"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "none",
+    strip.text = element_text(face = "bold"),
+    plot.title = element_text(face = "bold")
+  )
+
+```
+
+
+## Antihypertensive treatment-space reduction
+
+We summarize the reduction from observed medication regimens to class-based treatment options (Section 2.3.1).
+
+
+```{r treatment-space-reduction}
+# Treatment-space reduction: molecules -> class combinations -> final options
+
+treatment_data <- readr::read_csv(
+  "./outputs/01_data_preparation/02_treatment_construction/treatment_cleaned.csv",
+  show_col_types = FALSE
+)
+
+count_treatment_space <- function(data, population) {
+  data |>
+    dplyr::summarise(
+      population = population,
+      n_molecule_combinations =
+        dplyr::n_distinct(TREATMENT, na.rm = TRUE),
+      n_class_combinations =
+        dplyr::n_distinct(TREATMENT_CLASS, na.rm = TRUE),
+      n_final_options =
+        dplyr::n_distinct(TREATMENT_CLASS_FINAL, na.rm = TRUE)
+    ) |>
+    dplyr::mutate(
+      reduction_to_classes = round(
+        100 * (1 - n_class_combinations / n_molecule_combinations), 2
+      ),
+      total_reduction = round(
+        100 * (1 - n_final_options / n_molecule_combinations), 2
+      )
+    )
+}
+
+treatment_space_summary <- dplyr::bind_rows(
+  count_treatment_space(treatment_data, "All visits"),
+  count_treatment_space(
+    dplyr::filter(treatment_data, VISITORDER %in% 2:7),
+    "Six treatment decision points"
+  )
+)
+
+# Present the same results vertically to fit the PDF page.
+treatment_space_display <- data.frame(
+  Measure = c(
+    "Molecule combinations",
+    "Class combinations",
+    "Final treatment options",
+    "Reduction to classes (%)",
+    "Total reduction (%)"
+  ),
+  check.names = FALSE
+)
+
+for (i in seq_len(nrow(treatment_space_summary))) {
+  row <- treatment_space_summary[i, ]
+  treatment_space_display[[row$population]] <- c(
+    as.character(row$n_molecule_combinations),
+    as.character(row$n_class_combinations),
+    as.character(row$n_final_options),
+    sprintf("%.2f", row$reduction_to_classes),
+    sprintf("%.2f", row$total_reduction)
+  )
+}
+names(treatment_space_display)[3] <- "Six decision stages"
+
+knitr::kable(
+  treatment_space_display,
+  align = "lrr",
+  caption = "Reduction of the antihypertensive treatment space"
+)
+```
+
+
+
+
+```{r treatment-change-table}
+
+change_table <- longitudinal_complete |>
+  dplyr::arrange(MASKID, LONGITUDINAL_TIME) |>
+  dplyr::group_by(MASKID) |>
+  dplyr::mutate(
+    previous_treatment = dplyr::lag(TREATMENT),
+    changed = TREATMENT != previous_treatment
+  ) |>
+  dplyr::ungroup() |>
+  dplyr::filter(LONGITUDINAL_TIME > 0) |>
+  dplyr::group_by(LONGITUDINAL_TIME) |>
+  dplyr::summarise(
+    `Patients keeping same treatment (%)` = round(100 * (1 - mean(changed)), 1),
+    `Patients changing treatment (%)` = round(100 * mean(changed), 1),
+    .groups = "drop"
+  ) |>
+  dplyr::mutate(
+    Transition = c(
+      "0M → 1M",
+      "1M → 2M",
+      "2M → 3M",
+      "3M → 6M",
+      "6M → 9M",
+      "9M → 12M"
+    )
+  ) |>
+  dplyr::select(
+    Transition,
+    `Patients keeping same treatment (%)`,
+    `Patients changing treatment (%)`
+  )
+
+knitr::kable(
+  change_table,
+  col.names = c("Visit transition", "Same treatment (%)", "Changed (%)"),
+  align = "lrr",
+  caption = "Treatment changes between consecutive visits"
+)
+
+```
+
+# Session information
+
+```{r session-info}
+si <- sessionInfo()
+cat(si$R.version$version.string, "\n")
+cat("Platform:", si$platform, "\n")
+
+# Record package versions without machine-specific filesystem paths.
+packages <- c(si$otherPkgs, si$loadedOnly)
+versions <- vapply(packages, function(p) p$Version, character(1))
+versions <- versions[order(names(versions))]
+package_info <- paste(names(versions), versions, sep = " ")
+cat(strwrap(paste(package_info, collapse = ", "), width = 68),
+    sep = "\n")
+```

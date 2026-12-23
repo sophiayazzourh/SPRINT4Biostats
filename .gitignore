@@ -1,0 +1,83 @@
+# ==========================================================
+# SPRINT4Biostats - Strict publication whitelist
+# ==========================================================
+
+# Ignore everything by default
+*
+!*/
+
+# Repository documentation
+!/.gitignore
+!/README.md
+!/LICENSE
+!/LICENSE.md
+!/LICENSE.txt
+!/CITATION.cff
+
+# RStudio project configuration
+!/SPRINT4Biostats.Rproj
+
+# R source scripts
+!/scripts/**/*.R
+!/scripts/**/*.r
+
+# Approved R Markdown notebooks
+!01_data_preparation.Rmd
+!02_llm_harmonization.Rmd
+!03_gee_analysis.Rmd
+!04_qlearning.Rmd
+
+# Approved PDF reports at repository root
+!/01_data_preparation.pdf
+!/02_llm_harmonization.pdf
+!/03_gee_analysis.pdf
+!/04_qlearning.pdf
+
+# ==========================================================
+# Confidential data - NEVER COMMIT
+# ==========================================================
+
+output/
+outputs/
+data/
+raw_data/
+SPRINT/
+SPRINT_*/
+**/SPRINT_*/
+
+# Temporary files, backups and archives
+tmp/
+temp/
+backup/
+backups/
+archive/
+archives/
+
+# R and IDE sessions
+.Rhistory*
+.RData*
+.Rdata*
+.Ruserdata
+.Rproj.user/
+.Rapp.history
+.Renviron
+.Rprofile.local
+.vscode/
+
+# Generated files and caches
+*_cache/
+*_files/
+.quarto/
+.ipynb_checkpoints/
+
+# Credentials
+.env
+.env.*
+*.pem
+*.key
+credentials.json
+
+# Operating system
+.DS_Store
+._*
+__MACOSX/

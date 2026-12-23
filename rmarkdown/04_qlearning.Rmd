@@ -1,0 +1,545 @@
+---
+title: "Classical Q-learning Illustration"
+author: "Sophia Yazzourh"
+output:
+  html_document: default
+  pdf_document:
+    keep_tex: false
+knit: (function(inputFile, encoding) { root <- dirname(dirname(normalizePath(inputFile))); rmarkdown::render(inputFile, encoding = encoding, output_format = "pdf_document", output_dir = root, knit_root_dir = root) })
+geometry: margin=0.85in
+fontsize: 11pt
+header-includes:
+  - \usepackage{fvextra}
+  - \usepackage{adjustbox}
+  - \usepackage{etoolbox}
+  - \AtBeginDocument{\fvset{breaklines=true,breakanywhere=true,fontsize=\small}}
+  - \AtBeginDocument{\DefineVerbatimEnvironment{verbatim}{Verbatim}{breaklines=true,breakanywhere=true,fontsize=\small}}
+  - \AtBeginDocument{\RecustomVerbatimEnvironment{Highlighting}{Verbatim}{commandchars=\\\{\},breaklines=true,breakanywhere=true,fontsize=\small}}
+  - \BeforeBeginEnvironment{tabular}{\begin{adjustbox}{max width=\linewidth}}
+  - \AfterEndEnvironment{tabular}{\end{adjustbox}}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(fig.align = "center", out.width = "100%", fig.width = 7, fig.height = 4.5, dpi = 300,
+                      message = FALSE, warning = FALSE, error = FALSE,
+                      cache = FALSE)
+options(width = 72, pillar.width = 72)
+library(readr)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(ggplot2)
+library(scales)
+```
+
+# Classical Q-learning on the SPRINT dataset
+
+This document provides a reproducible illustration of classical Q-learning applied to the cleaned longitudinal SPRINT dataset to estimate longitudinal treatment strategies.
+
+The analysis compares three regression models used to approximate the Q-functions:
+
+- Ordinary Least Squares (OLS)
+- Linear Support Vector Regression (Linear SVR)
+- Random Forest (RF)
+
+Four intermediate reward definitions are considered:
+
+- SBP reduction (`delta_sbp`)
+- Negative SBP (`minus_sbp`)
+- Distance to the 120 mmHg target (`target_120`)
+- Distance to the 130 mmHg target (`target_130`)
+
+The complete analysis can be reproduced using:
+
+```{r run-qlearning, results="hide", fig.keep="none"}
+source("scripts/04_01_run_qlearning_sprint.R", encoding = "UTF-8")
+```
+
+The following results focus on the treatment policies learned under the different model and reward specifications.
+
+```{r import-results, message=FALSE, warning=FALSE}
+results_dir <- "outputs/04_qlearning"
+
+policy_summary <- read_csv(
+  file.path(
+    results_dir,
+    "policy_summary",
+    "all_policy_summaries_models.csv"
+  ),
+  show_col_types = FALSE
+)
+```
+
+# 1. Diversity of treatment recommendations
+
+We first examine the number of distinct treatment regimens recommended across patients at each decision stage. This provides a simple description of the extent to which the estimated policy varies between patients.
+
+```{r diversity-heatmap, message=FALSE, warning=FALSE, fig.width=8, fig.height=7}
+diversity <- policy_summary |>
+  group_by(model, reward, stage) |>
+  summarise(
+    n_treatments = n_distinct(recommended_treatment),
+    .groups = "drop"
+  ) |>
+  mutate(
+    Model = recode(
+      model,
+      "ols" = "OLS",
+      "svr_linear" = "Linear SVR",
+      "random_forest" = "Random Forest"
+    ),
+    Reward = recode(
+      reward,
+      "delta_sbp" = "SBP reduction",
+      "minus_sbp" = "Negative SBP",
+      "target_120" = "Target 120 mmHg",
+      "target_130" = "Target 130 mmHg"
+    ),
+    Model = factor(
+      Model,
+      levels = c("OLS", "Linear SVR", "Random Forest")
+    ),
+    Reward = factor(
+      Reward,
+      levels = c(
+        "SBP reduction",
+        "Negative SBP",
+        "Target 120 mmHg",
+        "Target 130 mmHg"
+      )
+    )
+  )
+
+ggplot(
+  diversity,
+  aes(
+    x = factor(stage),
+    y = Reward,
+    fill = n_treatments
+  )
+) +
+  geom_tile(
+    color = "white",
+    linewidth = 0.7
+  ) +
+  geom_text(
+    aes(label = n_treatments),
+    size = 4.5,
+    fontface = "bold"
+  ) +
+  facet_grid(
+    Model ~ .,
+    scales = "free_y",
+    space = "free_y",
+    switch = "y"
+  ) +
+  scale_fill_viridis_c(
+    option = "C",
+    begin = 0.15,
+    end = 0.95,
+    name = "Distinct\nrecommended\ntreatments"
+  ) +
+  labs(
+    title = "Diversity of treatment recommendations",
+    x = "Decision stage",
+    y = NULL
+  ) +
+  theme_bw(base_size = 13) +
+  theme(
+    panel.grid = element_blank(),
+    strip.background = element_blank(),
+    strip.placement = "outside",
+    strip.text.y.left = element_text(
+      angle = 0,
+      face = "bold",
+      size = 12
+    ),
+    axis.text.x = element_text(size = 11),
+    axis.text.y = element_text(size = 11),
+    axis.title.x = element_text(face = "bold"),
+    plot.title = element_text(
+      face = "bold",
+      hjust = 0.5,
+      size = 15
+    ),
+    legend.position = "bottom",
+    panel.spacing.y = unit(0.8, "lines")
+  )
+```
+
+OLS and Linear SVR recommend a single treatment regimen to all patients at each decision stage, irrespective of the reward definition. The recommended regimen may change across stages and rewards, so these models still learn stage-specific policies, but they exhibit essentially no patient-level variation in their recommendations.
+
+In contrast, Random Forest produces multiple treatment recommendations at every stage, with the number of distinct recommended regimens varying substantially across stages and reward definitions. Thus, among the models considered here, Random Forest is the only specification producing substantial patient-level heterogeneity in the estimated treatment policy.
+
+
+
+```{r compare-ols-svr, message=FALSE, warning=FALSE}
+# Compare OLS and Linear SVR recommendations
+ols_svr <- policy_summary |>
+  filter(model %in% c("ols", "svr_linear")) |>
+  group_by(reward, stage, model) |>
+  summarise(
+    n_regimens = n_distinct(recommended_treatment),
+    regimen = if (n_regimens == 1) {
+      first(recommended_treatment)
+    } else {
+      NA_character_
+    },
+    .groups = "drop"
+  ) |>
+  pivot_wider(
+    names_from = model,
+    values_from = c(n_regimens, regimen)
+  ) |>
+  mutate(
+    same_regimen = if_else(
+      n_regimens_ols == 1 & n_regimens_svr_linear == 1,
+      regimen_ols == regimen_svr_linear,
+      NA
+    )
+  ) |>
+  arrange(reward, stage)
+
+# 1. Same recommendation between OLS and SVR?
+print(as.data.frame(ols_svr), row.names = FALSE)
+
+# 2. Same recommendation across decision stages?
+ols_svr |>
+  group_by(reward) |>
+  summarise(
+    OLS_same_across_stages =
+      all(n_regimens_ols == 1) &&
+      n_distinct(regimen_ols) == 1,
+    SVR_same_across_stages =
+      all(n_regimens_svr_linear == 1) &&
+      n_distinct(regimen_svr_linear) == 1,
+    OLS_SVR_agree_at_all_stages =
+      all(same_regimen %in% TRUE),
+    .groups = "drop"
+  ) |>
+  print(n = Inf)
+```
+
+
+# 2. Drug-class composition of Random Forest recommendations
+
+Because Random Forest produces heterogeneous treatment recommendations, we next characterize these policies in terms of their constituent antihypertensive drug classes. Each recommended treatment combination is decomposed into individual drug classes, and the proportion of patient-level recommendations containing each class is calculated at every decision stage.
+
+```{r prepare-rf-class-summary, message=FALSE, warning=FALSE, include=FALSE}
+stage_totals <- policy_summary |>
+  group_by(model, reward, stage) |>
+  summarise(
+    total_recommendations = sum(n_patients),
+    .groups = "drop"
+  )
+
+class_recommendations <- policy_summary |>
+  mutate(
+    recommended_treatment = str_squish(recommended_treatment)
+  ) |>
+  separate_rows(
+    recommended_treatment,
+    sep = "\\s*\\+\\s*"
+  ) |>
+  rename(
+    drug_class = recommended_treatment
+  ) |>
+  mutate(
+    drug_class = str_squish(drug_class)
+  ) |>
+  group_by(
+    model,
+    reward,
+    stage,
+    drug_class
+  ) |>
+  summarise(
+    n_class_recommendations = sum(n_patients),
+    .groups = "drop"
+  ) |>
+  left_join(
+    stage_totals,
+    by = c("model", "reward", "stage")
+  ) |>
+  mutate(
+    class_proportion =
+      n_class_recommendations / total_recommendations
+  )
+
+# Include zero proportions when a drug class is absent at a given stage.
+# This ensures that stage-averaged proportions use all seven stages.
+class_recommendations_rf <- class_recommendations |>
+  filter(model == "random_forest") |>
+  tidyr::complete(
+    tidyr::nesting(reward, stage),
+    drug_class,
+    fill = list(
+      n_class_recommendations = 0,
+      class_proportion = 0
+    )
+  )
+
+class_summary_rf <- class_recommendations_rf |>
+  filter(model == "random_forest") |>
+  group_by(reward, drug_class) |>
+  summarise(
+    mean_class_proportion = mean(class_proportion),
+    .groups = "drop"
+  ) |>
+  mutate(
+    Reward = recode(
+      reward,
+      "delta_sbp" = "SBP reduction",
+      "minus_sbp" = "Negative SBP",
+      "target_120" = "Target 120 mmHg",
+      "target_130" = "Target 130 mmHg"
+    ),
+    Reward = factor(
+      Reward,
+      levels = c(
+        "SBP reduction",
+        "Negative SBP",
+        "Target 120 mmHg",
+        "Target 130 mmHg"
+      )
+    )
+  )
+
+drug_class_order <- class_summary_rf |>
+  group_by(drug_class) |>
+  summarise(
+    overall_mean = mean(mean_class_proportion),
+    .groups = "drop"
+  ) |>
+  arrange(overall_mean) |>
+  pull(drug_class)
+
+class_summary_rf <- class_summary_rf |>
+  mutate(
+    drug_class = factor(
+      drug_class,
+      levels = drug_class_order
+    )
+  )
+```
+
+## 2.1 Overall composition by reward definition
+
+To summarize the overall composition of the Random Forest policies, the drug-class proportions are averaged across decision stages for each reward definition.
+
+```{r treatment-class-frequency, message=FALSE, warning=FALSE, fig.width=8, fig.height=6}
+ggplot(
+  class_summary_rf,
+  aes(
+    x = Reward,
+    y = drug_class,
+    fill = mean_class_proportion
+  )
+) +
+  geom_tile(
+    color = "white",
+    linewidth = 0.7
+  ) +
+  geom_text(
+    aes(
+      label = percent(
+        mean_class_proportion,
+        accuracy = 1
+      )
+    ),
+    fontface = "bold",
+    size = 4
+  ) +
+  scale_fill_viridis_c(
+    option = "C",
+    begin = 0.10,
+    end = 0.95,
+    limits = c(0, 1),
+    breaks = seq(0, 1, by = 0.25),
+    labels = percent_format(accuracy = 1),
+    name = "Proportion of\nrecommendations"
+  ) +
+  labs(
+    title = "Drug classes in Random Forest recommendations",
+    subtitle = "Proportions averaged across decision stages",
+    x = "Reward definition",
+    y = "Drug class"
+  ) +
+  theme_bw(base_size = 13) +
+  theme(
+    panel.grid = element_blank(),
+    axis.text.x = element_text(
+      angle = 20,
+      hjust = 1,
+      face = "bold"
+    ),
+    axis.text.y = element_text(size = 11),
+    axis.title = element_text(face = "bold"),
+    plot.title = element_text(
+      face = "bold",
+      hjust = 0.5,
+      size = 15
+    ),
+    plot.subtitle = element_text(
+      hjust = 0.5,
+      size = 11
+    ),
+    legend.position = "bottom"
+  )
+```
+
+The composition of the Random Forest recommendations varies across reward definitions. Thiazides are frequently represented under all four rewards, while the relative use of ACE inhibitors, ARBs, beta-blockers, and calcium-channel blockers changes markedly across reward specifications. In particular, policies targeting SBP reduction or negative SBP contain substantially more ACE inhibitors, ARBs, and beta-blockers than the policy targeting 130 mmHg. This illustrates that the choice of reward affects not only the diversity of the estimated policy but also its therapeutic composition.
+
+# 3. Evolution of Random Forest recommendations across decision stages
+
+Finally, we retain the stage dimension to examine how the drug-class composition of the Random Forest policy evolves over the treatment sequence.
+
+```{r treatment-class-by-stage, message=FALSE, warning=FALSE, fig.width=10, fig.height=9}
+class_stage_rf <- class_recommendations_rf |>
+  mutate(
+    Reward = recode(
+      reward,
+      "delta_sbp" = "SBP reduction",
+      "minus_sbp" = "Negative SBP",
+      "target_120" = "Target 120 mmHg",
+      "target_130" = "Target 130 mmHg"
+    ),
+    Reward = factor(
+      Reward,
+      levels = c(
+        "SBP reduction",
+        "Negative SBP",
+        "Target 120 mmHg",
+        "Target 130 mmHg"
+      )
+    ),
+    drug_class = factor(
+      drug_class,
+      levels = drug_class_order
+    )
+  )
+
+ggplot(
+  class_stage_rf,
+  aes(
+    x = factor(stage),
+    y = drug_class,
+    fill = class_proportion
+  )
+) +
+  geom_tile(
+    color = "white",
+    linewidth = 0.5
+  ) +
+  geom_text(
+    aes(
+      label = percent(
+        class_proportion,
+        accuracy = 1
+      )
+    ),
+    size = 3.2,
+    fontface = "bold"
+  ) +
+  facet_wrap(
+    ~ Reward,
+    ncol = 2
+  ) +
+  scale_fill_viridis_c(
+    option = "C",
+    begin = 0.10,
+    end = 0.95,
+    limits = c(0, 1),
+    labels = percent_format(accuracy = 1),
+    name = "Recommendations\nincluding class"
+  ) +
+  labs(
+    title = "Drug-class composition of Random Forest recommendations",
+    subtitle = "Composition by decision stage and reward definition",
+    x = "Decision stage",
+    y = "Drug class"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(
+    panel.grid = element_blank(),
+    strip.text = element_text(
+      face = "bold",
+      size = 11
+    ),
+    axis.title = element_text(face = "bold"),
+    plot.title = element_text(
+      face = "bold",
+      hjust = 0.5
+    ),
+    plot.subtitle = element_text(
+      hjust = 0.5
+    ),
+    legend.position = "bottom"
+  )
+```
+
+The composition of the Random Forest policy is not constant across the treatment sequence. The prevalence of individual drug classes changes across decision stages, and these temporal patterns differ according to the reward definition. This stage-specific variation is consistent with the sequential nature of the estimated longitudinal treatment strategy: the treatment policy is allowed to evolve as patient history accumulates over follow-up.
+
+Together, these descriptive results show that the choice of Q-function model and reward specification materially affects the structure of the estimated treatment policy. OLS and Linear SVR yield stage-specific but essentially non-individualized recommendations, whereas Random Forest produces heterogeneous patient-level recommendations whose drug-class composition varies both with the reward definition and across decision stages.
+
+
+
+# 4. Out-of-sample predictive performance
+
+To complement the descriptive comparison of treatment recommendations, we
+assess the predictive performance of OLS, Linear SVR, and Random Forest at
+the final Q-learning stage (stage 6), using the SBP reduction reward
+(`delta_sbp`). The regression target is the observed change in systolic blood pressure between visits 5 and 6, using the covariates and treatment recorded at visit 5, rather than a recursively constructed pseudo-outcome.
+
+We use five-fold cross-validation with folds defined at the patient level.
+Each model is fitted on four folds and predicts the observed reward for
+patients in the held-out fold, **under the treatment actually received**.
+The visit-6 SBP, which is used to construct the outcome, is excluded from the predictors; visit-5 SBP is retained. All three models are evaluated against the same
+observed outcomes using root mean squared error (RMSE) and mean absolute
+error (MAE). Lower values indicate better predictive accuracy.
+
+The cross-validation analysis is included at the end of the original Q-learning script:
+
+
+```{r predictive-cv-results, message=FALSE, warning=FALSE}
+cv_dir <- file.path(results_dir, "predictive_cv")
+cv_summary <- readr::read_csv(
+  file.path(cv_dir, "stage6_cv_summary.csv"),
+  show_col_types = FALSE
+)
+
+cv_summary |>
+  mutate(
+    Model = recode(model,
+                   "ols" = "OLS",
+                   "svr_linear" = "Linear SVR",
+                   "random_forest" = "Random Forest")
+  ) |>
+  select(Model, n, RMSE, MAE, mean_error) |>
+  knitr::kable(digits = 3,
+               caption = "Five-fold out-of-sample prediction errors at stage 6 (SBP reduction reward).")
+```
+
+```{r predictive-cv-plot, message=FALSE, warning=FALSE, fig.width=7, fig.height=4}
+cv_summary |>
+  mutate(Model = factor(recode(model,
+                              "ols" = "OLS",
+                              "svr_linear" = "Linear SVR",
+                              "random_forest" = "Random Forest"),
+                        levels = c("OLS", "Linear SVR", "Random Forest"))) |>
+  select(Model, RMSE, MAE) |>
+  pivot_longer(cols = c(RMSE, MAE), names_to = "Metric", values_to = "Error") |>
+  ggplot(aes(x = Model, y = Error, fill = Model)) +
+  geom_col(width = 0.65, show.legend = FALSE) +
+  facet_wrap(~Metric, scales = "free_y") +
+  labs(title = "Out-of-sample predictive performance at stage 6",
+       x = NULL, y = "Prediction error (mmHg)") +
+  theme_bw(base_size = 12) +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+```
+
+These results quantify out-of-sample prediction accuracy for the final-stage
+reward under observed treatments. They do not estimate the expected outcome
+under the learned treatment policies, and therefore cannot establish whether
+patient-level personalization improves clinical outcomes. This distinction
+is addressed in the Discussion.

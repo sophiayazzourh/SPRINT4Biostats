@@ -1,0 +1,583 @@
+---
+title: "GEE analysis of longitudinal SPRINT data"
+author: "Janie Coulombe"
+date: "2026-10-01"
+output:
+  pdf_document:
+    keep_tex: false
+geometry: margin=0.85in
+fontsize: 11pt
+header-includes:
+  - \usepackage{fvextra}
+  - \usepackage{adjustbox}
+  - \usepackage{etoolbox}
+  - \AtBeginDocument{\fvset{breaklines=true,breakanywhere=true,fontsize=\small}}
+  - \AtBeginDocument{\DefineVerbatimEnvironment{verbatim}{Verbatim}{breaklines=true,breakanywhere=true,fontsize=\small}}
+  - \AtBeginDocument{\RecustomVerbatimEnvironment{Highlighting}{Verbatim}{commandchars=\\\{\},breaklines=true,breakanywhere=true,fontsize=\small}}
+  - \BeforeBeginEnvironment{tabular}{\begin{adjustbox}{max width=\linewidth}}
+  - \AfterEndEnvironment{tabular}{\end{adjustbox}}
+knit: (function(inputFile, encoding) { root <- dirname(dirname(normalizePath(inputFile))); rmarkdown::render(inputFile, encoding = encoding, output_format = "pdf_document", output_dir = root, knit_root_dir = root, clean = TRUE) })
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(fig.align = "center", out.width = "100%", fig.width = 7, fig.height = 4.5, dpi = 300,
+                      message = FALSE, warning = FALSE, error = FALSE,
+                      cache = FALSE)
+options(width = 72, pillar.width = 72)
+```
+
+##  Read the data
+
+```{r}
+data <- read.csv("outputs/01_data_preparation/longitudinal_complete.csv")
+```
+The analytic dataset contains repeated observations. Only aggregate counts are
+reported; individual histories are never displayed.
+
+```{r cohort-summary}
+knitr::kable(
+  data.frame(
+    Characteristic = c("Participants", "Longitudinal observations",
+                       "Distinct treatment options"),
+    N = c(length(unique(data$MASKID)), nrow(data),
+          length(unique(data$TREATMENT)))
+  ),
+  caption = "Analytic cohort"
+)
+```
+
+## Analysis description
+
+We use generalized estimating equations (GEEs) to account for the
+correlation among repeated systolic blood pressure (SBP) measurements.
+We adjust for age, gender, race, HDL cholesterol, cardiovascular disease
+history, and smoking history. We consider independence, exchangeable,
+and first-order autoregressive (AR(1)) working correlation structures.
+
+Two cumulative exposures, evaluated using treatment history through
+the preceding visit, are considered:
+
+1. Number of treatment-regimen changes, including additions, withdrawals,
+   and switches.
+2. Number of new drug classes prescribed since baseline, excluding
+   classes already prescribed earlier in the observed history.
+
+## Construction of cumulative exposures
+
+The next R code computes these exposures.
+
+```{r}
+attach(data)
+list_id<- data$MASKID[!duplicated(data$MASKID)]
+```
+ 
+```{r}
+# Exposure: add 1 if there is a change since last month (addition, removal, switch)
+datacumul<- data[1,]
+datacumul$cumulative_change <- NA
+
+# remove this row with missing values
+
+for(i in 1:7704){
+
+  ID<-  list_id[i]
+  dat<- data[data$MASKID==ID,] # keep data for that patient
+  dat_l<- nrow(dat) # record their number of data rows
+  count <- 0 # initial cumulative exposure is zero
+  countvec <- rep(1, dat_l)  # to store cumulative exposure for each row
+  countvec[1]<- 0
+  if(dat_l>=2){  countvec[2]<-0}
+  
+ if (dat_l >= 3) { # only do this in those with more than 2 rows, to see if there
+   # has been previous changes, e.g., at 3rd row to see if there was a change in 2nd       row compared with 1st row, and so on
+         for (j in 3:(dat_l))  {
+             if (  dat$TREATMENT[j-1] != dat$TREATMENT[j-2]) { count <- count + 1  }
+             countvec[(j)] <- count
+         }
+     }
+
+  dat$cumulative_change <- countvec # this include those who only had one row and others
+  datacumul<- rbind(datacumul, dat)
+}
+data_cumul<- datacumul[-1,]
+
+```
+
+For the second exposure, the cumulative exposure is increased by one unit anytime
+an additional class that had not been prescribed before is prescribed (by time t-1, for the exposure at time t)
+
+```{r}
+datacumul<- data_cumul[1,]
+datacumul$cumulative_addclass <- NA
+
+for(i in 1:7704){
+  
+  ID<-  list_id[i]
+  dat<- data_cumul[data_cumul$MASKID==ID,] # keep data for that patient
+  dat_l<- nrow(dat) # record their number of data rows
+
+  countvec <- rep(1, dat_l)  # to store cumulative exposure for each row
+  countvec[1]<- 0
+  count<- 0
+    
+  if(dat_l>=2){  countvec[2]<-0}
+  
+  # keep track of the classes given on row 1 (first record)
+  list_row1<- c( strsplit(dat[1,]$TREATMENT, " \\+ ")[[1]] )
+  
+  if (dat_l >= 3) {  
+         for (j in 3:dat_l) {
+             drugs<- strsplit(dat[(j-1),]$TREATMENT, " \\+ ")[[1]]
+             drugs_new<- setdiff(drugs, list_row1)
+            if (length(drugs_new) > 0) {
+              count <- count + length(drugs_new)
+              list_row1 <- c(list_row1, drugs_new)
+             }
+             countvec[j] <- count
+             list_row1<- unique(c(list_row1, drugs))
+         }
+     }
+
+  dat$cumulative_addclass <- countvec 
+  datacumul<- rbind(datacumul, dat)
+  
+}
+data_cumul2<- datacumul[-1,]
+
+```
+
+```{r}
+exposure_summary <- rbind(
+  "Treatment changes" = summary(data_cumul2$cumulative_change),
+  "New drug classes" = summary(data_cumul2$cumulative_addclass)
+)
+knitr::kable(exposure_summary, digits = 3,
+             caption = "Distribution of cumulative exposures")
+```
+
+## Model estimation
+
+We fit the three GEEs with different working correlation structures for each exposure.
+
+### Exposure 1: treatment changes
+
+```{r}
+library(geepack)
+
+data_cumul2$MASKID <- factor(data_cumul2$MASKID)
+data_cumul2$cumulative_change2 <- (data_cumul2$cumulative_change)^2
+
+GEE_independence <- geeglm(
+  SEATSYS ~ cumulative_change + cumulative_change2  +RZ_AGE + GENDER + HDL +
+    CVDHISTORY + RACE + SMOKED100,
+  id = MASKID, data = data_cumul2, family = gaussian,
+  corstr = "independence")
+
+```
+
+```{r}
+GEE_exchangeable <- geeglm(
+  SEATSYS ~ cumulative_change +  cumulative_change2 + RZ_AGE + GENDER + HDL +
+    CVDHISTORY + RACE + SMOKED100,
+  id = MASKID, data = data_cumul2, family = gaussian,
+  corstr = "exchangeable")
+
+```
+
+```{r}
+GEE_autoregressive <- geeglm(
+  SEATSYS ~ cumulative_change + cumulative_change2 + RZ_AGE + GENDER + HDL +
+    CVDHISTORY + RACE + SMOKED100,
+  id = MASKID, data = data_cumul2, family = gaussian,
+  corstr = "ar1")
+
+```
+
+### Exposure 2: new drug classes
+
+The cumulative exposure increases by the number of previously unprescribed
+classes introduced up to the preceding visit.
+
+```{r}
+
+data_cumul2$cumulative_addclass2<-(data_cumul2$cumulative_addclass)^2
+GEE_independence2 <- geeglm(
+  SEATSYS ~ cumulative_addclass + cumulative_addclass2 + RZ_AGE + GENDER + HDL +
+    CVDHISTORY + RACE + SMOKED100,
+  id = MASKID, data = data_cumul2, family = gaussian,
+  corstr = "independence")
+
+```
+ 
+```{r}
+GEE_exchangeable2 <- geeglm(
+  SEATSYS ~ cumulative_addclass+ cumulative_addclass2 + RZ_AGE + GENDER + HDL +
+    CVDHISTORY + RACE + SMOKED100,
+  id = MASKID, data = data_cumul2, family = gaussian,
+  corstr = "exchangeable")
+
+```
+
+```{r}
+GEE_autoregressive2 <- geeglm(
+  SEATSYS ~ cumulative_addclass+ cumulative_addclass2 + RZ_AGE + GENDER + HDL +
+    CVDHISTORY + RACE + SMOKED100,
+  id = MASKID, data = data_cumul2, family = gaussian,
+  corstr = "ar1")
+
+```
+
+## Regression results
+
+The table reports the linear and quadratic exposure terms for all six
+models, with robust 95% confidence intervals and the p-value for the
+quadratic term.
+
+```{r gee-results, echo=FALSE}
+summarize_gee <- function(fit, exposure, correlation) {
+  b <- coef(fit)
+  V <- vcov(fit)
+  ci <- function(j) {
+    se <- sqrt(V[j, j])
+    sprintf("%.2f (%.2f, %.2f)", b[j],
+            b[j] - 1.96 * se, b[j] + 1.96 * se)
+  }
+  p <- summary(fit)$coefficients[3, "Pr(>|W|)"]
+  data.frame(
+    Exposure = exposure,
+    Correlation = correlation,
+    Linear = ci(2),
+    Quadratic = ci(3),
+    p = if (p < 0.001) "<0.001" else sprintf("%.3f", p)
+  )
+}
+
+gee_results <- rbind(
+  summarize_gee(GEE_independence, "Changes", "Independence"),
+  summarize_gee(GEE_exchangeable, "Changes", "Exchangeable"),
+  summarize_gee(GEE_autoregressive, "Changes", "AR(1)"),
+  summarize_gee(GEE_independence2, "New classes", "Independence"),
+  summarize_gee(GEE_exchangeable2, "New classes", "Exchangeable"),
+  summarize_gee(GEE_autoregressive2, "New classes", "AR(1)")
+)
+knitr::kable(
+  gee_results,
+  col.names = c("Exposure", "Correlation", "Linear (95% CI)",
+                "Quadratic (95% CI)", "p (quadratic)"),
+  align = "llrrr",
+  caption = "Adjusted GEE estimates by working correlation structure"
+)
+```
+
+The point estimates vary across working correlation structures, which
+weight repeated measurements differently.
+
+## Marginal expected systolic blood pressure
+
+For each cumulative exposure value, we evaluate the linear predictor
+using observed values of the other covariates and average over the
+design matrix. The shaded areas represent robust 95% confidence intervals.
+The full prediction code is retained in the R Markdown source.
+
+### Treatment changes
+
+```{r gee-plot-packages, include=FALSE}
+library(ggplot2)
+```
+
+```{r gee-plot-changes, echo=FALSE, fig.width=9, fig.height=3.8, fig.cap="Estimated mean SBP by cumulative treatment changes."}
+drug_values <- sort(unique(data_cumul2$cumulative_change))
+
+beta <- coef(GEE_independence)
+V <- vcov(GEE_independence)
+
+results <- data.frame()
+for (k in drug_values) {
+  # Keep everyone's observed covariates
+  d <- data_cumul2
+  # Set cumulative number of drug classes to k for everyone
+  d$cumulative_change <- k
+  d$cumulative_change2 <- k^2
+
+  # Design matrix
+  X <- model.matrix(
+    ~ cumulative_change + cumulative_change2 + RZ_AGE + GENDER + HDL +
+      CVDHISTORY + RACE + SMOKED100,
+    data = d
+  )
+  # Average design vector
+  Xbar <- colMeans(X)
+  # Marginal expected SEATSYS
+  mu <- as.numeric(Xbar %*% beta)
+  # SE using robust GEE covariance matrix
+  se <- sqrt(as.numeric(
+    t(Xbar) %*% V %*% Xbar
+  ))
+  results <- rbind(
+    results,
+    data.frame(
+      cumulative_change = k,
+      expected = mu,
+      lower = mu - 1.96 * se,
+      upper = mu + 1.96 * se
+    )
+  )
+}
+ 
+p_change_indep <- ggplot(results,
+            aes(x = cumulative_change,
+                y = expected)) +
+  geom_line(linewidth = 1) +
+  geom_ribbon(     aes(ymin = lower, ymax = upper), alpha = 0.20  ) +
+  labs( title = "Independence ",x="",
+           y = "Mean SBP (mmHg)"   ) +
+  theme_classic(base_size = 12)+
+  coord_cartesian(ylim = c(122, 132)) 
+
+beta <- coef(GEE_exchangeable)
+V <- vcov(GEE_exchangeable)
+results <- data.frame()
+for (k in drug_values) {
+  # Keep everyone's observed covariates
+  d <- data_cumul2
+  # Set cumulative number of drug classes to k for everyone
+  d$cumulative_change <- k
+    d$cumulative_change2 <- k^2
+
+  # Design matrix
+  X <- model.matrix(
+    ~ cumulative_change + cumulative_change2 +RZ_AGE + GENDER + HDL +
+      CVDHISTORY + RACE + SMOKED100,
+    data = d
+  )
+  # Average design vector
+  Xbar <- colMeans(X)
+  # Marginal expected SEATSYS
+  mu <- as.numeric(Xbar %*% beta)
+  # SE using robust GEE covariance matrix
+  se <- sqrt(as.numeric(
+    t(Xbar) %*% V %*% Xbar
+  ))
+  results <- rbind(
+    results,
+    data.frame(
+      cumulative_change = k,
+      expected = mu,
+      lower = mu - 1.96 * se,
+      upper = mu + 1.96 * se
+    )
+  )
+}
+ 
+p_change_exchan <- ggplot(results,
+            aes(x = cumulative_change,
+                y = expected)) +
+  geom_line(linewidth = 1) +
+  geom_ribbon(     aes(ymin = lower, ymax = upper), alpha = 0.20  ) +
+  labs(title = "Exchangeable ",
+       x = " ",
+    y = NULL   ) +
+  theme_classic(base_size = 12)+
+  coord_cartesian(ylim = c(122, 132)) 
+
+beta <- coef(GEE_autoregressive)
+V <- vcov(GEE_autoregressive)
+results <- data.frame()
+for (k in drug_values) {
+  # Keep everyone's observed covariates
+  d <- data_cumul2
+  # Set cumulative number of drug classes to k for everyone
+  d$cumulative_change <- k
+    d$cumulative_change2 <- k^2
+
+  # Design matrix
+  X <- model.matrix(
+    ~ cumulative_change +cumulative_change2 + RZ_AGE + GENDER + HDL +
+      CVDHISTORY + RACE + SMOKED100,
+    data = d
+  )
+  # Average design vector
+  Xbar <- colMeans(X)
+  # Marginal expected SEATSYS
+  mu <- as.numeric(Xbar %*% beta)
+  # SE using robust GEE covariance matrix
+  se <- sqrt(as.numeric(
+    t(Xbar) %*% V %*% Xbar
+  ))
+  results <- rbind(
+    results,
+    data.frame(
+      cumulative_change = k,
+      expected = mu,
+      lower = mu - 1.96 * se,
+      upper = mu + 1.96 * se
+    )
+  )
+}
+ 
+p_change_autoreg <- ggplot(results,
+            aes(x = cumulative_change,
+                y = expected)) +
+  geom_line(linewidth = 1) +
+  geom_ribbon(     aes(ymin = lower, ymax = upper), alpha = 0.20  ) +
+  labs( title = "Autoregressive ",x="",
+            y = NULL   ) +
+  theme_classic(base_size = 12)+
+  coord_cartesian(ylim = c(122, 132)) 
+
+library(grid)
+final_plot_nbSwitches<- gridExtra::grid.arrange(p_change_indep, p_change_exchan, p_change_autoreg, ncol = 3, bottom = textGrob(
+    "Cumulative number of treatment changes"))
+
+```
+
+### New drug classes
+
+```{r gee-plot-classes, echo=FALSE, fig.width=9, fig.height=3.8, fig.cap="Estimated mean SBP by cumulative new drug classes."}
+drug_values <- sort(unique(data_cumul2$cumulative_addclass))
+
+beta <- coef(GEE_independence2)
+V <- vcov(GEE_independence2)
+
+results <- data.frame()
+for (k in drug_values) {
+  # Keep everyone's observed covariates
+  d <- data_cumul2
+  # Set cumulative number of drug classes to k for everyone
+  d$cumulative_addclass <- k
+    d$cumulative_addclass2 <- k^2
+
+  # Design matrix
+  X <- model.matrix(
+    ~ cumulative_addclass +cumulative_addclass2 + RZ_AGE + GENDER + HDL +
+      CVDHISTORY + RACE + SMOKED100,
+    data = d
+  )
+  # Average design vector
+  Xbar <- colMeans(X)
+  # Marginal expected SEATSYS
+  mu <- as.numeric(Xbar %*% beta)
+  # SE using robust GEE covariance matrix
+  se <- sqrt(as.numeric(
+    t(Xbar) %*% V %*% Xbar
+  ))
+  results <- rbind(
+    results,
+    data.frame(
+      cumulative_addclass = k,
+      expected = mu,
+      lower = mu - 1.96 * se,
+      upper = mu + 1.96 * se
+    )
+  )
+}
+ 
+p_addclass_indep <- ggplot(results,
+            aes(x = cumulative_addclass,
+                y = expected)) +
+  geom_line(linewidth = 1) +
+  geom_ribbon(     aes(ymin = lower, ymax = upper), alpha = 0.20  ) +
+  labs( title = "Independence ", x="",
+           y = "Mean SBP (mmHg)"   ) +
+  theme_classic(base_size = 12)+
+  coord_cartesian(ylim = c(123, 133)) 
+
+beta <- coef(GEE_exchangeable2)
+V <- vcov(GEE_exchangeable2)
+
+results <- data.frame()
+for (k in drug_values) {
+  # Keep everyone's observed covariates
+  d <- data_cumul2
+  # Set cumulative number of drug classes to k for everyone
+  d$cumulative_addclass <- k
+    d$cumulative_addclass2 <- k^2
+
+  # Design matrix
+  X <- model.matrix(
+    ~ cumulative_addclass +cumulative_addclass2 + RZ_AGE + GENDER + HDL +
+      CVDHISTORY + RACE + SMOKED100,
+    data = d
+  )
+  # Average design vector
+  Xbar <- colMeans(X)
+  # Marginal expected SEATSYS
+  mu <- as.numeric(Xbar %*% beta)
+  # SE using robust GEE covariance matrix
+  se <- sqrt(as.numeric(
+    t(Xbar) %*% V %*% Xbar
+  ))
+  results <- rbind(
+    results,
+    data.frame(
+      cumulative_addclass = k,
+      expected = mu,
+      lower = mu - 1.96 * se,
+      upper = mu + 1.96 * se
+    )
+  )
+}
+ 
+p_addclass_exchan <- ggplot(results,
+            aes(x = cumulative_addclass,
+                y = expected)) +
+  geom_line(linewidth = 1) +
+  geom_ribbon(     aes(ymin = lower, ymax = upper), alpha = 0.20  ) +
+  labs(title = "Exchangeable ",
+       x = " ",
+    y = NULL   ) +
+  theme_classic(base_size = 12)+
+  coord_cartesian(ylim = c(123, 133)) 
+
+beta <- coef(GEE_autoregressive2)
+V <- vcov(GEE_autoregressive2)
+
+results <- data.frame()
+for (k in drug_values) {
+  # Keep everyone's observed covariates
+  d <- data_cumul2
+  # Set cumulative number of drug classes to k for everyone
+  d$cumulative_addclass <- k
+    d$cumulative_addclass2 <- k^2
+
+  # Design matrix
+  X <- model.matrix(
+    ~ cumulative_addclass +cumulative_addclass2 + RZ_AGE + GENDER + HDL +
+      CVDHISTORY + RACE + SMOKED100,
+    data = d
+  )
+  # Average design vector
+  Xbar <- colMeans(X)
+  # Marginal expected SEATSYS
+  mu <- as.numeric(Xbar %*% beta)
+  # SE using robust GEE covariance matrix
+  se <- sqrt(as.numeric(
+    t(Xbar) %*% V %*% Xbar
+  ))
+  results <- rbind(
+    results,
+    data.frame(
+      cumulative_addclass = k,
+      expected = mu,
+      lower = mu - 1.96 * se,
+      upper = mu + 1.96 * se
+    )
+  )
+}
+ 
+p_addclass_autoreg <- ggplot(results,
+            aes(x = cumulative_addclass,
+                y = expected)) +
+  geom_line(linewidth = 1) +
+  geom_ribbon(     aes(ymin = lower, ymax = upper), alpha = 0.20  ) +
+  labs( title = "Autoregressive ",x="",
+            y = NULL   ) +
+  theme_classic(base_size = 12)+
+  coord_cartesian(ylim = c(123, 133)) 
+
+library(grid)
+final_plot_nbAHclasses <-  gridExtra::grid.arrange(p_addclass_indep, p_addclass_exchan, p_addclass_autoreg, ncol = 3, bottom = textGrob(
+    "Cumulative number of new drug classes"))
+ 
+```
+ 

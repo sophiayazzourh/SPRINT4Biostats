@@ -1,0 +1,392 @@
+---
+title: "SPRINT: LLM-assisted versus expert medication harmonization"
+author: "Sophia Yazzourh"
+output:
+  pdf_document:
+    keep_tex: false
+  html_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+knit: (function(inputFile, encoding) { root <- dirname(dirname(normalizePath(inputFile))); rmarkdown::render(inputFile, encoding = encoding, output_format = "pdf_document", output_dir = root, knit_root_dir = root) })
+geometry: margin=0.85in
+fontsize: 11pt
+header-includes:
+  - \usepackage{fvextra}
+  - \usepackage{adjustbox}
+  - \usepackage{etoolbox}
+  - \AtBeginDocument{\fvset{breaklines=true,breakanywhere=true,fontsize=\small}}
+  - \AtBeginDocument{\DefineVerbatimEnvironment{verbatim}{Verbatim}{breaklines=true,breakanywhere=true,fontsize=\small}}
+  - \AtBeginDocument{\RecustomVerbatimEnvironment{Highlighting}{Verbatim}{commandchars=\\\{\},breaklines=true,breakanywhere=true,fontsize=\small}}
+  - \BeforeBeginEnvironment{tabular}{\begin{adjustbox}{max width=\linewidth}}
+  - \AfterEndEnvironment{tabular}{\end{adjustbox}}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(fig.align = "center", out.width = "100%", fig.width = 7, fig.height = 4.5, dpi = 300,
+                      message = FALSE, warning = FALSE, error = FALSE,
+                      cache = FALSE)
+options(width = 72, pillar.width = 72)
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE
+)
+```
+
+This notebook reproduces the medication-name harmonization comparison described in the SPRINT manuscript. The unit of comparison is a unique raw medication name, not a patient or prescription record. Classification coverage and agreement are evaluated separately.
+
+## Packages
+
+```{r packages}
+library(haven)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(readr)
+```
+
+## Data preparation
+
+```{r paths}
+data_dir <- "SPRINT_2025-12/SPRINT/data"
+save_dir <- "outputs/02_llm_harmonization/"
+expert_path <- "outputs/01_data_preparation/02_treatment_construction/treatment_cleaned.csv"
+llm_path <- file.path(save_dir, "medication_clean.csv")
+
+dir.create(save_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r extract-raw-medications}
+bp_med_path <- file.path(data_dir, "bp_med_log_v2.sas7bdat")
+
+if (!file.exists(bp_med_path)) {
+  stop("Cannot find bp_med_log_v2.sas7bdat.")
+}
+
+bp_med <- read_sas(bp_med_path)
+
+med_cols <- names(bp_med)[
+  str_detect(names(bp_med), "^MEDNAME[0-9]+$")
+]
+
+bp_med_names <- bp_med |>
+  filter(VISITORDER %in% 2:8) |>
+  select(all_of(med_cols)) |>
+  pivot_longer(
+    cols = everything(),
+    names_to = "MED_FIELD",
+    values_to = "MEDNAME_RAW"
+  ) |>
+  mutate(
+    MEDNAME_RAW = as.character(MEDNAME_RAW),
+    MEDNAME_RAW = str_remove(MEDNAME_RAW, "^b'"),
+    MEDNAME_RAW = str_remove(MEDNAME_RAW, "'$"),
+    MEDNAME_RAW = str_trim(MEDNAME_RAW)
+  ) |>
+  filter(!is.na(MEDNAME_RAW), MEDNAME_RAW != "")
+
+medication_list <- bp_med_names |>
+  distinct(MEDNAME_RAW) |>
+  arrange(MEDNAME_RAW)
+
+nrow(medication_list)
+
+write_csv(
+  medication_list,
+  file.path(save_dir, "medications_raw.csv")
+)
+```
+
+## LLM-assisted medication harmonization
+
+The original LLM-generated script is retained in `scripts/02_01_chatgpt_treatment.R`. Its executable adaptation is used for the analysis. Raw medication-name listings and record-level diagnostics are not displayed in this report.
+
+```{r llm-harmonization, results="hide", fig.keep="none"}
+source("scripts/02_02_chatgpt_treatment_executable.R")
+```
+
+## Comparison with expert harmonization
+
+```{r expert-reference}
+if (!file.exists(expert_path)) {
+  stop("Expert-cleaned data missing: ", expert_path)
+}
+
+expert <- read_csv(expert_path, show_col_types = FALSE)
+
+expert_reference <- bind_rows(
+  lapply(1:10, function(i) {
+    expert |>
+      transmute(
+        MEDNAME_RAW = .data[[paste0("MEDNAME", i)]],
+        MEDICATION_EXPERT = .data[[paste0("MEDNAME", i, "_clean")]]
+      )
+  })
+) |>
+  filter(!is.na(MEDNAME_RAW), MEDNAME_RAW != "") |>
+  distinct(MEDNAME_RAW, MEDICATION_EXPERT)
+```
+
+```{r expert-classes}
+script <- parse("scripts/01_02_treatment_construction.R")
+
+eval(
+  script[
+    sapply(script, function(x) {
+      is.call(x) &&
+        identical(x[[1]], as.name("<-")) &&
+        identical(x[[2]], as.name("CLASS_MAP"))
+    })
+  ][[1]]
+)
+
+eval(
+  script[
+    sapply(script, function(x) {
+      is.call(x) &&
+        identical(x[[1]], as.name("<-")) &&
+        identical(x[[2]], as.name("treatment_to_classes"))
+    })
+  ][[1]]
+)
+
+expert_reference <- expert_reference |>
+  mutate(
+    CLASS_EXPERT = sapply(
+      MEDICATION_EXPERT,
+      treatment_to_classes
+    )
+  )
+```
+
+```{r join-workflows}
+if (!file.exists(llm_path)) {
+  stop("LLM output missing: ", llm_path)
+}
+
+chatgpt <- read_csv(llm_path, show_col_types = FALSE)
+
+comparison <- expert_reference |>
+  left_join(
+    chatgpt |>
+      select(
+        MEDNAME_RAW,
+        medication_clean,
+        medication_class,
+        mapping_status
+      ),
+    by = "MEDNAME_RAW"
+  ) |>
+  rename(
+    MEDICATION_CHATGPT = medication_clean,
+    CLASS_CHATGPT = medication_class,
+    STATUS_CHATGPT = mapping_status
+  )
+```
+
+## Harmonization of class nomenclatures
+
+The crosswalk harmonizes class labels only and does not modify medication-level classification decisions.
+
+```{r class-crosswalk}
+comparison <- comparison |>
+  mutate(
+    CLASS_CHATGPT_HARMONIZED = case_when(
+      CLASS_CHATGPT == "ACE_inhibitor" ~ "ACEi",
+      CLASS_CHATGPT == "ACE_inhibitor_thiazide" ~ "ACEi + Thiazide",
+      CLASS_CHATGPT == "calcium_channel_blocker_ACE_inhibitor" ~ "ACEi + CCB",
+
+      CLASS_CHATGPT == "ARB" ~ "ARB",
+      CLASS_CHATGPT == "ARB_thiazide" ~ "ARB + Thiazide",
+      CLASS_CHATGPT == "ARB_thiazide_like" ~ "ARB + Thiazide",
+      CLASS_CHATGPT == "calcium_channel_blocker_ARB" ~ "ARB + CCB",
+      CLASS_CHATGPT == "renin_inhibitor_ARB" ~ "ARB + DirectReninInhibitor",
+
+      CLASS_CHATGPT == "calcium_channel_blocker" ~ "CCB",
+
+      CLASS_CHATGPT == "beta_blocker" ~ "BetaBlocker",
+      CLASS_CHATGPT == "beta_blocker_thiazide" ~ "BetaBlocker + Thiazide",
+
+      CLASS_CHATGPT == "alpha1_blocker" ~ "AlphaBlocker",
+
+      CLASS_CHATGPT %in% c(
+        "central_alpha2_agonist",
+        "central_sympatholytic"
+      ) ~ "CentralAgent",
+
+      CLASS_CHATGPT == "direct_renin_inhibitor" ~ "DirectReninInhibitor",
+      CLASS_CHATGPT == "direct_vasodilator" ~ "Vasodilator",
+      CLASS_CHATGPT == "loop_diuretic" ~ "LoopDiuretic",
+
+      CLASS_CHATGPT %in% c(
+        "potassium_sparing_diuretic",
+        "aldosterone_antagonist"
+      ) ~ "PotassiumSparing",
+
+      CLASS_CHATGPT %in% c(
+        "potassium_sparing_diuretic_thiazide",
+        "aldosterone_antagonist_thiazide"
+      ) ~ "PotassiumSparing + Thiazide",
+
+      CLASS_CHATGPT %in% c(
+        "thiazide_diuretic",
+        "thiazide_like_diuretic"
+      ) ~ "Thiazide",
+
+      TRUE ~ NA_character_
+    )
+  )
+```
+
+## Classification coverage
+
+```{r classification-coverage}
+coverage <- comparison |>
+  summarise(
+    n_raw = n_distinct(MEDNAME_RAW),
+    n_expert_classified = sum(!is.na(CLASS_EXPERT)),
+    n_expert_not_classified = sum(is.na(CLASS_EXPERT)),
+    n_llm_mapped = sum(!is.na(MEDICATION_CHATGPT)),
+    n_llm_unmapped = sum(is.na(MEDICATION_CHATGPT)),
+    n_llm_classified_in_expert_nomenclature =
+      sum(!is.na(CLASS_CHATGPT_HARMONIZED)),
+    n_jointly_classified =
+      sum(!is.na(CLASS_EXPERT) &
+          !is.na(CLASS_CHATGPT_HARMONIZED))
+  ) |>
+  mutate(
+    pct_expert_classified =
+      100 * n_expert_classified / n_raw,
+    pct_llm_mapped =
+      100 * n_llm_mapped / n_raw,
+    pct_llm_classified_in_expert_nomenclature =
+      100 * n_llm_classified_in_expert_nomenclature / n_raw,
+    pct_jointly_classified =
+      100 * n_jointly_classified / n_raw
+  )
+
+# Coverage is displayed in the manuscript summary below.
+```
+
+## Agreement between workflows
+
+Agreement is calculated among medication names classified by both workflows.
+
+```{r class-agreement}
+class_agreement <- comparison |>
+  filter(
+    !is.na(CLASS_EXPERT),
+    !is.na(CLASS_CHATGPT_HARMONIZED)
+  ) |>
+  summarise(
+    n = n(),
+    n_agreement =
+      sum(CLASS_EXPERT == CLASS_CHATGPT_HARMONIZED),
+    pct_agreement =
+      100 * mean(CLASS_EXPERT == CLASS_CHATGPT_HARMONIZED)
+  )
+
+class_agreement
+```
+
+## Discordant classifications
+
+```{r discordant-classifications}
+disagreements <- comparison |>
+  filter(
+    !is.na(CLASS_EXPERT),
+    !is.na(CLASS_CHATGPT_HARMONIZED),
+    CLASS_EXPERT != CLASS_CHATGPT_HARMONIZED
+  ) |>
+  select(
+    MEDNAME_RAW,
+    MEDICATION_EXPERT,
+    MEDICATION_CHATGPT,
+    CLASS_EXPERT,
+    CLASS_CHATGPT,
+    CLASS_CHATGPT_HARMONIZED
+  )
+
+cat("Number of discordant medication names:", nrow(disagreements), "\n")
+```
+
+
+## Results reported in the manuscript
+
+```{r manuscript-results}
+manuscript_results <- comparison |>
+  summarise(
+    `Unique raw medication names` = n_distinct(MEDNAME_RAW),
+    `Expert-classified names` = sum(!is.na(CLASS_EXPERT)),
+    `LLM-mapped names` = sum(!is.na(MEDICATION_CHATGPT)),
+    `LLM-classified names (expert nomenclature)` =
+      sum(!is.na(CLASS_CHATGPT_HARMONIZED)),
+    `Jointly classified names` =
+      sum(!is.na(CLASS_EXPERT) &
+          !is.na(CLASS_CHATGPT_HARMONIZED)),
+    `Agreements` =
+      sum(
+        CLASS_EXPERT == CLASS_CHATGPT_HARMONIZED,
+        na.rm = TRUE
+      ),
+    `Disagreements` =
+      sum(
+        CLASS_EXPERT != CLASS_CHATGPT_HARMONIZED,
+        na.rm = TRUE
+      )
+  )
+
+n_total <- manuscript_results$`Unique raw medication names`
+n_joint <- manuscript_results$`Jointly classified names`
+
+results_table <- tibble(
+  Measure = c(
+    "Unique raw medication names",
+    "Expert classification",
+    "LLM medication mapping",
+    "LLM classification in expert nomenclature",
+    "Jointly classified medication names",
+    "Agreement among jointly classified names",
+    "Discordant classifications"
+  ),
+  N = unlist(manuscript_results[1, ]),
+  Percentage = c(
+    100,
+    100 * manuscript_results$`Expert-classified names` / n_total,
+    100 * manuscript_results$`LLM-mapped names` / n_total,
+    100 * manuscript_results$`LLM-classified names (expert nomenclature)` / n_total,
+    100 * n_joint / n_total,
+    100 * manuscript_results$Agreements / n_joint,
+    100 * manuscript_results$Disagreements / n_joint
+  )
+)
+
+results_table |>
+  mutate(Percentage = sprintf("%.1f%%", Percentage)) |>
+  knitr::kable(
+    caption = "Medication harmonization: coverage and agreement"
+  )
+```
+
+
+## Export results
+
+The detailed medication-name outputs are generated locally for reproducibility. They are not intended for public redistribution.
+
+```{r export-results}
+write_csv(
+  coverage,
+  file.path(save_dir, "comparison_coverage_summary.csv")
+)
+
+write_csv(
+  class_agreement,
+  file.path(save_dir, "comparison_agreement_summary.csv")
+)
+
+write_csv(
+  disagreements,
+  file.path(save_dir, "comparison_disagreements.csv")
+)
+```
